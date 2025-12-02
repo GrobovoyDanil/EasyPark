@@ -10,6 +10,7 @@ class ParkingSpot(Base):
     number = Column(String)
     status = Column(String)  # 'free' или 'occupied'
     row = Column(String)
+    occupied_by = Column(String, nullable=True)
 
 class User(Base):
     __tablename__ = 'users'

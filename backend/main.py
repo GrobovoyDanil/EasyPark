@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi import FastAPI, HTTPException, Depends, status, Body
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from typing import Annotated, List, Optional
 from sqlalchemy.orm import Session
@@ -19,13 +19,14 @@ app = FastAPI()
 
 origins = [
     "http://localhost:3001",
+    "http://localhost:3000"
 ]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
@@ -62,6 +63,7 @@ class ParkingSpotBase(BaseModel):
 
 class ParkingSpotModel(ParkingSpotBase):
     id: int
+    occupied_by: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -123,11 +125,11 @@ def init_data():
         existing_spots = db.query(models.ParkingSpot).count()
         if existing_spots == 0:
             spots_data = [
-                {"number": "A1", "status": "free", "row": "A"},
-                {"number": "A2", "status": "occupied", "row": "A"},
-                {"number": "B1", "status": "free", "row": "B"},
-                {"number": "B2", "status": "free", "row": "B"},
-                {"number": "C1", "status": "occupied", "row": "C"},
+                {"number": "A1", "status": "free", "row": "A","occupied_by": None},
+                {"number": "A2", "status": "occupied", "row": "A","occupied_by": None},
+                {"number": "B1", "status": "free", "row": "B","occupied_by": None},
+                {"number": "B2", "status": "free", "row": "B","occupied_by": None},
+                {"number": "C1", "status": "occupied", "row": "C","occupied_by": None},
             ]
             for spot_data in spots_data:
                 db_spot = models.ParkingSpot(**spot_data)
@@ -197,11 +199,81 @@ async def read_parking_spots(db: db_dependency, skip: int = 0, limit: int = 100)
     spots = db.query(models.ParkingSpot).offset(skip).limit(limit).all()
     return spots
 
-@app.put("/parking-spots/{spot_id}", response_model=ParkingSpotModel)
-async def update_parking_spot(spot_id: int, spot: ParkingSpotBase, db: db_dependency, current_user: models.User = Depends(get_current_user)):
+# @app.put("/parking-spots/{spot_id}", response_model=ParkingSpotModel)
+# async def update_parking_spot(spot_id: int, spot: ParkingSpotBase, db: db_dependency, current_user: models.User = Depends(get_current_user)):
+#     db_spot = db.query(models.ParkingSpot).filter(models.ParkingSpot.id == spot_id).first()
+#     if db_spot is None:
+#         raise HTTPException(status_code=404, detail="Spot not found")
+#     db_spot.number = spot.number
+#     db_spot.status = spot.status
+#     db_spot.row = spot.row
+#     db.commit()
+#     db.refresh(db_spot)
+#     return db_spot
+
+class ParkingSpotStatusUpdate(BaseModel):
+    status: str
+
+@app.patch("/parking-spots/{spot_id}", response_model=ParkingSpotModel)
+async def update_parking_spot_status(
+    spot_id: int,
+    update_data: ParkingSpotStatusUpdate,
+    db: Session = Depends(get_db),                    # ← Прямо так, без Annotated!
+    current_user: models.User = Depends(get_current_user)
+):
+    if update_data.status not in ["free", "occupied"]:
+        raise HTTPException(status_code=400, detail="Invalid status")
+
     db_spot = db.query(models.ParkingSpot).filter(models.ParkingSpot.id == spot_id).first()
-    if db_spot is None:
+    if not db_spot:
+        raise HTTPException(status_code=404, detail="Parking spot not found")
+    
+    if db_spot.status == "free" and update_data.status == "occupied":
+        # Проверяем, занято ли уже что-то этим пользователем
+        # Ищем любое место, где occupied_by совпадает с текущим пользователем
+        if current_user.role != "admin": 
+            # Эта проверка применяется только для обычных пользователей
+            existing_spot = db.query(models.ParkingSpot).filter(
+                models.ParkingSpot.occupied_by == current_user.email
+            ).first()
+
+            if existing_spot:
+                raise HTTPException(
+                    status_code=400, 
+                    detail=f"У вас уже занято место {existing_spot.number}. Сначала освободите его."
+                )
+
+        db_spot.status = "occupied"
+        db_spot.occupied_by = current_user.email
+
+    if db_spot.status == "free" and update_data.status == "occupied":
+        db_spot.status = "occupied"
+        db_spot.occupied_by = current_user.email
+    elif db_spot.status == "occupied" and update_data.status == "free":
+        if current_user.role == "admin" or db_spot.occupied_by == current_user.email:
+            db_spot.status = "free"
+            db_spot.occupied_by = None
+        else:
+            raise HTTPException(status_code=403, detail="Вы не можете освободить чужое место")
+
+    db.commit()
+    db.refresh(db_spot)
+    return db_spot
+
+@app.put("/parking-spots/{spot_id}", response_model=ParkingSpotModel)
+async def admin_full_update_parking_spot(
+    spot_id: int,
+    spot: ParkingSpotBase,
+    db: db_dependency,
+    current_user = Depends(get_current_user)
+):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only administrators can fully edit parking spots")
+
+    db_spot = db.query(models.ParkingSpot).filter(models.ParkingSpot.id == spot_id).first()
+    if not db_spot:
         raise HTTPException(status_code=404, detail="Spot not found")
+
     db_spot.number = spot.number
     db_spot.status = spot.status
     db_spot.row = spot.row
